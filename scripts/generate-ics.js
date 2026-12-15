@@ -1,4 +1,4 @@
-import { writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const API_URL = 'https://sastamalanseurakunta.fi/wp-json/custom/v1/events';
@@ -170,11 +170,58 @@ function toEvent(event) {
   return lines;
 }
 
+function helsinkiYear(date) {
+  return Number(new Intl.DateTimeFormat('en-US', { timeZone: EVENT_TIMEZONE, year: 'numeric' }).format(date));
+}
+
+// Parse "20261115T110000Z" into a Date.
+function parseUtcStamp(stamp) {
+  const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(stamp ?? '');
+  return m ? new Date(Date.UTC(m[1], m[2] - 1, m[3], m[4], m[5], m[6])) : null;
+}
+
+// The church API only returns upcoming events, so past events would vanish from the feed
+// on the next run. Read them back from the previously generated feed.ics and keep those
+// that started earlier in the current (Helsinki) year and are no longer returned by the API.
+function readRetainedPastEvents(currentUids, now) {
+  if (!existsSync(OUTPUT_PATH)) {
+    return [];
+  }
+  const unfolded = readFileSync(OUTPUT_PATH, 'utf8').replace(/\r?\n[ \t]/g, '').split(/\r?\n/);
+  const year = helsinkiYear(now);
+  const retained = [];
+  let block = null;
+  for (const line of unfolded) {
+    if (line === 'BEGIN:VEVENT') {
+      block = [line];
+    } else if (block) {
+      block.push(line);
+      if (line === 'END:VEVENT') {
+        const field = (name) => block.find((l) => l.startsWith(`${name}:`))?.slice(name.length + 1);
+        const uid = field('UID');
+        const start = parseUtcStamp(field('DTSTART'));
+        if (uid && start && !currentUids.has(uid) && start < now && helsinkiYear(start) === year) {
+          retained.push({ start, lines: block });
+        }
+        block = null;
+      }
+    }
+  }
+  return retained;
+}
+
 async function main() {
+  const now = new Date();
   const allEvents = await fetchAllEvents();
-  const events = allEvents
+  const fetched = allEvents
     .filter((event) => hasTerm(event, 'srk_tax', PARISH_TAX_ID) && hasTerm(event, 'pwd_events_category', CATEGORY_ID))
-    .sort((a, b) => `${a.start_date} ${a.start_time}`.localeCompare(`${b.start_date} ${b.start_time}`));
+    .map((event) => {
+      const lines = toEvent(event);
+      return { start: parseUtcStamp(lines.find((l) => l.startsWith('DTSTART:')).slice(8)), lines };
+    });
+  const currentUids = new Set(fetched.map(({ lines }) => lines.find((l) => l.startsWith('UID:')).slice(4)));
+  const retained = readRetainedPastEvents(currentUids, now);
+  const events = [...retained, ...fetched].sort((a, b) => a.start - b.start);
 
   const calendarLines = [
     'BEGIN:VCALENDAR',
@@ -185,14 +232,17 @@ async function main() {
     `X-WR-CALNAME:${CALENDAR_NAME}`,
     `X-WR-TIMEZONE:${EVENT_TIMEZONE}`,
     'X-PUBLISHED-TTL:PT1H',
-    ...events.flatMap(toEvent),
+    ...events.flatMap(({ lines }) => lines),
     'END:VCALENDAR',
   ];
 
   const output = calendarLines.map(foldLine).join('\r\n') + '\r\n';
 
   writeFileSync(OUTPUT_PATH, output);
-  console.log(`Wrote ${events.length} events (of ${allEvents.length} fetched) to ${OUTPUT_PATH}`);
+  console.log(
+    `Wrote ${events.length} events (${fetched.length} from API of ${allEvents.length} fetched, ` +
+      `${retained.length} past events kept from previous feed) to ${OUTPUT_PATH}`,
+  );
 }
 
 main().catch((error) => {
